@@ -6,7 +6,10 @@ from langchain_core.messages import AIMessage
 from langgraph.types import Command
 
 import common
-import main_langchain
+from agents import langchain as main_langchain
+from agents.crewai_tools import MCPTool
+from backend import papers, reviews
+from config import MODEL
 from guardrails import ALLOWLIST, SCHEMAS
 
 
@@ -39,16 +42,36 @@ async def test_graph_routing_and_hitl(monkeypatch, approved):
                 AIMessage(content=f"Результат {role}"),
             ]
         )
-    messages.append(AIMessage(content="Фінальний огляд mail@example.com"))
+    # Writer справді зберігає документ; supervisor не підміняє його своєю редакцією.
+    messages.insert(
+        -1,
+        AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "save_review",
+                    "args": {
+                        "title": "FastRP",
+                        "content": "Фінальний огляд mail@example.com",
+                    },
+                    "id": "save",
+                }
+            ],
+        ),
+    )
+    messages.append(AIMessage(content="Короткий підсумок від supervisor"))
+    import server
+
+    monkeypatch.setattr(common, "MCP_URL", server.mcp)
     model = ScriptedModel(messages=iter(messages))
 
-    async def publish(name, content, approved):
+    async def publish(review_id, approved):
         if approved:
-            publications.append(content)
+            publications.append(reviews.get_review(review_id, "draft")["content"])
         return "published" if approved else "denied"
 
     monkeypatch.setattr(main_langchain, "publish", publish)
-    graph = main_langchain.build_graph(model)
+    graph = main_langchain.build_graph(model, planned=False)
     config = {"configurable": {"thread_id": "test"}}
     result = await graph.ainvoke({"messages": [("user", "FastRP")]}, config)
     handoffs = [
@@ -66,6 +89,14 @@ async def test_graph_routing_and_hitl(monkeypatch, approved):
     if approved:
         assert publications == ["Фінальний огляд [EMAIL]"]
     assert result["publication"] == ("published" if approved else "denied")
+    model.messages = iter([AIMessage(content="Уточнення без нового рев’ю")])
+    follow_up = await graph.ainvoke(
+        {"messages": [("user", "Поясни один термін")]}, config
+    )
+    assert not follow_up.get("__interrupt__")
+    assert follow_up["publication"] == ""
+    assert follow_up["content"] == "Уточнення без нового рев’ю"
+    assert len(publications) == int(approved)
 
 
 @pytest.mark.asyncio
@@ -74,7 +105,7 @@ async def test_declined_publication_never_calls_mcp(monkeypatch):
         pytest.fail("MCP не має викликатися після відмови")
 
     monkeypatch.setattr(common, "call_tool", forbidden)
-    assert await common.publish("review", "text", False) == "Публікацію відхилено"
+    assert await common.publish("0" * 32, False) == "Публікацію відхилено"
 
 
 @pytest.mark.asyncio
@@ -94,9 +125,22 @@ async def test_invalid_tool_arguments_are_returned_without_calling_mcp(monkeypat
 def test_crewai_wiring_without_paid_calls(monkeypatch):
     from crewai import Crew, Process
 
-    import main_crewai
+    from agents import crewai as main_crewai
 
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-not-a-real-key")
+
+    def tools(self, mcps):
+        return [
+            MCPTool(
+                name=name,
+                description="MCP",
+                role_name=self.role,
+                args_schema=SCHEMAS[name],
+            )
+            for name in ALLOWLIST[self.role]
+        ]
+
+    monkeypatch.setattr(main_crewai.ResearchAgent, "get_mcp_tools", tools)
 
     def kickoff(self):
         assert self.process == Process.hierarchical
@@ -106,12 +150,14 @@ def test_crewai_wiring_without_paid_calls(monkeypatch):
         assert self.tasks[0].agent is None
         assert len(self.agents) == 3
         for agent in self.agents:
+            assert agent.mcps
             assert {tool.name for tool in agent.tools} == ALLOWLIST[agent.role]
             assert not agent.allow_delegation
         return SimpleNamespace(raw="Огляд", token_usage=None)
 
     monkeypatch.setattr(Crew, "kickoff", kickoff)
-    content, usage = main_crewai.run_crew("FastRP")
+    content, usage, draft = main_crewai.run_crew("FastRP")
+    assert draft is None
     assert content == "Огляд"
     assert not any(usage.values())
 
@@ -122,9 +168,24 @@ def test_crewai_manager_delegates_and_can_revisit_agents(monkeypatch):
     from openai.resources.chat.completions import Completions
     from openai.types.chat import ChatCompletion
 
-    import main_crewai
+    import server
+    from agents import crewai as main_crewai
 
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-not-a-real-key")
+    monkeypatch.setattr(common, "MCP_URL", server.mcp)
+    monkeypatch.setattr(
+        main_crewai.ResearchAgent,
+        "get_mcp_tools",
+        lambda self, mcps: [
+            MCPTool(
+                name=name,
+                description="MCP",
+                role_name=self.role,
+                args_schema=SCHEMAS[name],
+            )
+            for name in ALLOWLIST[self.role]
+        ],
+    )
     roles = ["research_agent", "analysis_agent", "research_agent", "writer_agent"]
     replies = []
     for index, role in enumerate(roles):
@@ -146,6 +207,11 @@ def test_crewai_manager_delegates_and_can_revisit_agents(monkeypatch):
                 f"Final Answer: Результат {role}",
             ]
         )
+        if role == "writer_agent":
+            replies.insert(
+                -1,
+                'Thought: Save the review.\nAction: save_review\nAction Input: {"title": "Review", "content": "Збережений огляд"}',
+            )
     replies.append("Final Answer: Огляд mail@example.com")
     replies = iter(replies)
     prompts = []
@@ -155,7 +221,7 @@ def test_crewai_manager_delegates_and_can_revisit_agents(monkeypatch):
         return ChatCompletion(
             id=f"test-{len(prompts)}",
             created=0,
-            model=common.MODEL,
+            model=MODEL,
             object="chat.completion",
             choices=[
                 {
@@ -169,12 +235,15 @@ def test_crewai_manager_delegates_and_can_revisit_agents(monkeypatch):
 
     # Підміняємо тільки відповіді API: Crew та інструменти делегації справжні.
     monkeypatch.setattr(Completions, "create", completion)
-    content, usage = main_crewai.run_crew("FastRP")
+    content, usage, draft = main_crewai.run_crew("FastRP")
+    assert draft["review_id"]
+    assert (
+        reviews.get_review(draft["review_id"], "draft")["content"] == "Збережений огляд"
+    )
     assert content == "Огляд [EMAIL]"
     assert usage["total_tokens"] == 15 * len(prompts)
-    expected_roles = [role for worker in roles for role in ("manager", worker)] + [
-        "manager"
-    ]
+    expected_roles = [role for worker in roles for role in ("manager", worker)]
+    expected_roles.extend(["writer_agent", "manager"])
     assert len(prompts) == len(expected_roles)
     assert all(
         prompt.startswith(f"You are {role}.")
@@ -202,9 +271,13 @@ async def test_langchain_tool_calls_real_mcp(monkeypatch):
                 ]
             )
 
-    monkeypatch.setattr(server.arxiv, "Client", FakeClient)
+    monkeypatch.setattr(papers.arxiv, "Client", FakeClient)
     monkeypatch.setattr(common, "MCP_URL", server.mcp)
-    tool = main_langchain.agent_tools("research_agent")[0]
+    tool = next(
+        tool
+        for tool in main_langchain.agent_tools("research_agent")
+        if tool.name == "search_papers"
+    )
     result = await tool.ainvoke({"query": "FastRP"})
     import json
 
@@ -213,9 +286,8 @@ async def test_langchain_tool_calls_real_mcp(monkeypatch):
 
 def test_crewai_tool_calls_real_mcp(monkeypatch, tmp_path):
     import server
-    from main_crewai import MCPTool
+    from agents.crewai_tools import MCPTool
 
-    monkeypatch.setattr(server, "__file__", str(tmp_path / "server.py"))
     monkeypatch.setattr(common, "MCP_URL", server.mcp)
     tool = MCPTool(
         name="save_review",
@@ -223,13 +295,14 @@ def test_crewai_tool_calls_real_mcp(monkeypatch, tmp_path):
         role_name="writer_agent",
         args_schema=SCHEMAS["save_review"],
     )
-    tool.to_structured_tool().invoke(
-        {
-            "name": "review",
-            "content": "Огляд",
-            "security_context": {"agent_fingerprint": {"id": "test"}},
-        }
-    )
-    assert (tmp_path / "reviews/drafts/review.md").read_text(
-        encoding="utf-8"
-    ) == "Огляд"
+    with common.capture_review() as draft:
+        tool.to_structured_tool().invoke(
+            {
+                "title": "Огляд",
+                "content": "Огляд",
+                "security_context": {"agent_fingerprint": {"id": "test"}},
+            }
+        )
+    assert draft["review_id"]
+    assert reviews.get_review(draft["review_id"], "draft")["content"] == "Огляд"
+    assert draft["url"].startswith("http://")

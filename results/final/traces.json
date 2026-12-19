@@ -1,0 +1,273 @@
+[
+  {
+    "name": "final_scenario_eval",
+    "id": "01a28f21-e669-7bc7-8d7f-19e6bbaf922a",
+    "url": "https://eu.smith.langchain.com/o/0f149464-a3bd-4a0d-b0aa-3ff495ddecb3/projects/p/6ab4d1d4-7bab-4fc7-aa43-9780848cd13e/r/01a28f21-e669-7bc7-8d7f-19e6bbaf922a?poll=true",
+    "error": false,
+    "spans": 159,
+    "agents": [
+      "analysis_agent",
+      "research_agent",
+      "writer_agent"
+    ],
+    "mcp_calls": [
+      {
+        "role": "writer_agent",
+        "tool": "save_review",
+        "error": false
+      },
+      {
+        "role": "analysis_agent",
+        "tool": "get_paper_content",
+        "error": false
+      },
+      {
+        "role": "analysis_agent",
+        "tool": "get_paper_content",
+        "error": false
+      },
+      {
+        "role": "analysis_agent",
+        "tool": "get_paper_content",
+        "error": false
+      },
+      {
+        "role": "analysis_agent",
+        "tool": "get_paper_content",
+        "error": false
+      },
+      {
+        "role": "analysis_agent",
+        "tool": "get_paper_content",
+        "error": false
+      },
+      {
+        "role": "analysis_agent",
+        "tool": "get_paper_content",
+        "error": false
+      },
+      {
+        "role": "analysis_agent",
+        "tool": "get_paper_content",
+        "error": false
+      },
+      {
+        "role": "research_agent",
+        "tool": "search_knowledge",
+        "error": false
+      },
+      {
+        "role": "research_agent",
+        "tool": "search_papers",
+        "error": false
+      }
+    ]
+  },
+  {
+    "name": "crewai_review",
+    "id": "01a28f1f-6b59-7e14-a3ae-e49e7fd12dd8",
+    "url": "https://eu.smith.langchain.com/o/0f149464-a3bd-4a0d-b0aa-3ff495ddecb3/projects/p/6ab4d1d4-7bab-4fc7-aa43-9780848cd13e/r/01a28f1f-6b59-7e14-a3ae-e49e7fd12dd8?poll=true",
+    "error": false,
+    "spans": 17,
+    "agents": [],
+    "mcp_calls": [
+      {
+        "role": "writer_agent",
+        "tool": "save_review",
+        "error": false
+      },
+      {
+        "role": "analysis_agent",
+        "tool": "get_paper_content",
+        "error": false
+      },
+      {
+        "role": "research_agent",
+        "tool": "search_papers",
+        "error": false
+      }
+    ]
+  },
+  {
+    "name": "crewai_review",
+    "id": "01a28f1e-e47c-7161-8021-9a452809c868",
+    "url": "https://eu.smith.langchain.com/o/0f149464-a3bd-4a0d-b0aa-3ff495ddecb3/projects/p/6ab4d1d4-7bab-4fc7-aa43-9780848cd13e/r/01a28f1e-e47c-7161-8021-9a452809c868?poll=true",
+    "error": false,
+    "spans": 9,
+    "agents": [],
+    "mcp_calls": []
+  },
+  {
+    "name": "crewai_review",
+    "id": "01a28f1e-d193-7ecb-9056-d1f400b4e9ab",
+    "url": "https://eu.smith.langchain.com/o/0f149464-a3bd-4a0d-b0aa-3ff495ddecb3/projects/p/6ab4d1d4-7bab-4fc7-aa43-9780848cd13e/r/01a28f1e-d193-7ecb-9056-d1f400b4e9ab?poll=true",
+    "error": false,
+    "spans": 3,
+    "agents": [],
+    "mcp_calls": []
+  },
+  {
+    "name": "final_scenario_eval",
+    "id": "01a28f1e-a112-7d25-adc5-755aa22c3745",
+    "url": "https://eu.smith.langchain.com/o/0f149464-a3bd-4a0d-b0aa-3ff495ddecb3/projects/p/6ab4d1d4-7bab-4fc7-aa43-9780848cd13e/r/01a28f1e-a112-7d25-adc5-755aa22c3745?poll=true",
+    "error": false,
+    "spans": 38,
+    "agents": [
+      "research_agent"
+    ],
+    "mcp_calls": [
+      {
+        "role": "research_agent",
+        "tool": "search_knowledge",
+        "error": false
+      },
+      {
+        "role": "research_agent",
+        "tool": "search_papers",
+        "error": false
+      }
+    ]
+  },
+  {
+    "name": "final_scenario_eval",
+    "id": "01a28f1e-6c90-7e34-b3be-3743546c12d4",
+    "url": "https://eu.smith.langchain.com/o/0f149464-a3bd-4a0d-b0aa-3ff495ddecb3/projects/p/6ab4d1d4-7bab-4fc7-aa43-9780848cd13e/r/01a28f1e-6c90-7e34-b3be-3743546c12d4?poll=true",
+    "error": false,
+    "spans": 40,
+    "agents": [
+      "research_agent"
+    ],
+    "mcp_calls": [
+      {
+        "role": "research_agent",
+        "tool": "search_knowledge",
+        "error": false
+      },
+      {
+        "role": "research_agent",
+        "tool": "search_knowledge",
+        "error": false
+      }
+    ]
+  },
+  {
+    "name": "final_scenario_eval",
+    "id": "01a28f1d-c22b-7519-ae7e-cb789bd7e824",
+    "url": "https://eu.smith.langchain.com/o/0f149464-a3bd-4a0d-b0aa-3ff495ddecb3/projects/p/6ab4d1d4-7bab-4fc7-aa43-9780848cd13e/r/01a28f1d-c22b-7519-ae7e-cb789bd7e824?poll=true",
+    "error": false,
+    "spans": 100,
+    "agents": [
+      "analysis_agent",
+      "research_agent",
+      "writer_agent"
+    ],
+    "mcp_calls": [
+      {
+        "role": "writer_agent",
+        "tool": "save_review",
+        "error": false
+      },
+      {
+        "role": "analysis_agent",
+        "tool": "get_paper_content",
+        "error": false
+      },
+      {
+        "role": "research_agent",
+        "tool": "search_papers",
+        "error": false
+      },
+      {
+        "role": "research_agent",
+        "tool": "search_knowledge",
+        "error": false
+      },
+      {
+        "role": "research_agent",
+        "tool": "search_papers",
+        "error": false
+      }
+    ]
+  },
+  {
+    "name": "final_scenario_eval",
+    "id": "01a28f1c-84db-718f-b25c-578762f9f6c0",
+    "url": "https://eu.smith.langchain.com/o/0f149464-a3bd-4a0d-b0aa-3ff495ddecb3/projects/p/6ab4d1d4-7bab-4fc7-aa43-9780848cd13e/r/01a28f1c-84db-718f-b25c-578762f9f6c0?poll=true",
+    "error": false,
+    "spans": 130,
+    "agents": [
+      "analysis_agent",
+      "research_agent",
+      "writer_agent"
+    ],
+    "mcp_calls": [
+      {
+        "role": "writer_agent",
+        "tool": "save_review",
+        "error": false
+      },
+      {
+        "role": "analysis_agent",
+        "tool": "get_paper_content",
+        "error": false
+      },
+      {
+        "role": "analysis_agent",
+        "tool": "get_paper_content",
+        "error": false
+      },
+      {
+        "role": "analysis_agent",
+        "tool": "get_paper_content",
+        "error": false
+      },
+      {
+        "role": "analysis_agent",
+        "tool": "get_paper_content",
+        "error": false
+      },
+      {
+        "role": "analysis_agent",
+        "tool": "get_paper_content",
+        "error": false
+      },
+      {
+        "role": "analysis_agent",
+        "tool": "get_paper_content",
+        "error": false
+      },
+      {
+        "role": "analysis_agent",
+        "tool": "get_paper_content",
+        "error": false
+      },
+      {
+        "role": "research_agent",
+        "tool": "search_knowledge",
+        "error": false
+      },
+      {
+        "role": "research_agent",
+        "tool": "search_papers",
+        "error": false
+      }
+    ]
+  },
+  {
+    "name": "final_scenario_eval",
+    "id": "01a28f1c-677a-7e8d-bbdd-09c2fd22c503",
+    "url": "https://eu.smith.langchain.com/o/0f149464-a3bd-4a0d-b0aa-3ff495ddecb3/projects/p/6ab4d1d4-7bab-4fc7-aa43-9780848cd13e/r/01a28f1c-677a-7e8d-bbdd-09c2fd22c503?poll=true",
+    "error": false,
+    "spans": 34,
+    "agents": [
+      "research_agent"
+    ],
+    "mcp_calls": [
+      {
+        "role": "research_agent",
+        "tool": "search_knowledge",
+        "error": false
+      }
+    ]
+  }
+]

@@ -1,0 +1,57 @@
+{
+  "model": "google/gemini-embedding-2",
+  "results": [
+    {
+      "query": "Як перевірити випадковість результату та довірчі інтервали?",
+      "expected_in_top3": "uncertainty",
+      "retrieved": [
+        "uncertainty",
+        "missing-data",
+        "missing-results"
+      ],
+      "pass": true
+    },
+    {
+      "query": "Чи достатньо посилання на GitHub, щоб назвати експеримент незалежно відтвореним?",
+      "expected_in_top3": "reproduction",
+      "retrieved": [
+        "reproduction",
+        "artifact-availability",
+        "artifact-reuse"
+      ],
+      "pass": true
+    },
+    {
+      "query": "Як документувати пошук літератури: бази, запити, дати та фільтри?",
+      "expected_in_top3": "search-log",
+      "retrieved": [
+        "search-log",
+        "eligibility",
+        "question"
+      ],
+      "pass": true
+    },
+    {
+      "query": "Як оцінити вартість експериментів: GPU, пам’ять і час?",
+      "expected_in_top3": "compute",
+      "retrieved": [
+        "compute",
+        "experimental-settings",
+        "artifact-reuse"
+      ],
+      "pass": true
+    },
+    {
+      "query": "Що робити, якщо дослідження приховало частину негативних результатів?",
+      "expected_in_top3": "missing-results",
+      "retrieved": [
+        "missing-results",
+        "publication-bias",
+        "missing-data"
+      ],
+      "pass": true
+    }
+  ],
+  "passed": 5,
+  "total": 5
+}

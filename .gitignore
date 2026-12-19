@@ -10,5 +10,12 @@ wheels/
 .venv
 .uv-cache/
 .pytest_cache/
+.ruff_cache/
 .env
 reviews/
+chroma_db/
+agent_state.db*
+reviews.db*
+results/**/*.log
+node_modules/
+.npm-cache/
