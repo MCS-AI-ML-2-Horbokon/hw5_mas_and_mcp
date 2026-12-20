@@ -1,14 +1,21 @@
+"""
+Дослідницька команда CrewAI з hierarchical manager і трьома спеціалістами.
+"""
+
 import os
 
 from crewai import LLM, Agent, Crew, Process, Task
+from crewai.crews.crew_output import CrewOutput
+from crewai.llms.providers.openai.completion import OpenAICompletion
 from crewai.mcp import MCPServerHTTP, create_static_tool_filter
-from langsmith import traceable
 from langsmith.wrappers import wrap_openai
 
 from agents.crewai_tools import ResearchAgent
 from common import capture_review
 from config import BASE_URL, MAX_RETRIES, MCP_URL, MODEL, REASONING, TIMEOUT_SECONDS
+from domain import AgentRole, SavedReview
 from guardrails import ALLOWLIST, redact_pii, sanitize_output
+from observability import traced
 from prompts import MANAGER_PROMPT, ROLES, SAFETY
 
 PROVIDER = "openai"
@@ -17,13 +24,16 @@ MANAGER_MAX_ITER = 12
 STOP_WORDS = ["\nObservation:", "\nThought:"]
 
 
-@traceable(name="crewai_task")
+@traced(name="crewai_task")
 def task_completed(output):
     return {"agent": output.agent, "output": redact_pii(output.raw)}
 
 
-@traceable(name="crewai_review")
-def run_crew(question: str):
+@traced(name="crewai_review")
+def run_crew(question: str) -> tuple[str, dict[str, int], SavedReview | None]:
+    """
+    Виконує делеговану задачу та повертає текст, usage і фактично збережений документ.
+    """
     llm = LLM(
         model=MODEL,
         provider=PROVIDER,
@@ -34,6 +44,8 @@ def run_crew(question: str):
         stop=STOP_WORDS,
         extra_body={"reasoning": REASONING},
     )
+    # LLM — фабрика: provider=openai повертає саме native OpenAICompletion.
+    assert isinstance(llm, OpenAICompletion)
     llm.client = wrap_openai(llm.client)
     agents = []
     for role, prompt in ROLES.items():
@@ -57,9 +69,11 @@ def run_crew(question: str):
         agent.tools = agent.get_mcp_tools(agent.mcps)
         if {tool.name for tool in agent.tools} != ALLOWLIST[role]:
             raise RuntimeError(f"Не завантажено MCP-tools для {role}")
+
         agents.append(agent)
+
     manager = Agent(
-        role="manager",
+        role=AgentRole.MANAGER,
         goal=MANAGER_PROMPT,
         backstory="Керуєш командою дослідників і перевіряєш їхні результати." + SAFETY,
         llm=llm,
@@ -82,6 +96,9 @@ def run_crew(question: str):
     )
     with capture_review() as draft:
         result = crew.kickoff()
+
+    assert isinstance(result, CrewOutput)
+
     # Усі агенти використовують одну LLM, тому враховуємо її usage лише раз.
     usage = llm.get_token_usage_summary().model_dump()
-    return sanitize_output(result.raw), usage, draft or None
+    return sanitize_output(result.raw), usage, draft.review

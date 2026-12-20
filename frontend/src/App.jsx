@@ -13,21 +13,32 @@ export default function App() {
   return (
     <div className="workspace">
       <aside className="sidebar island">
-        <header><Link to="/">Дослідник</Link><p>Наукові статті та огляди</p></header>
+        <header>
+          <Link to="/">Дослідник</Link>
+          <p>Наукові статті та огляди</p>
+        </header>
         <Link className="button" to="/">+ Новий чат</Link>
         <nav aria-label="Чати">
           <h2>Чати</h2>
           {chats.loading && !chats.data && <p role="status">Завантаження…</p>}
           {chats.error && <p role="alert">{chats.error}</p>}
           {chats.data?.length === 0 && <p>Ще немає розмов</p>}
-          {chats.data?.map((chat) => <NavLink key={chat.thread_id} to={`/chats/${chat.thread_id}`}>{chat.title}</NavLink>)}
+          {chats.data?.map((chat) => (
+            <NavLink key={chat.thread_id} to={`/chats/${chat.thread_id}`}>
+              {chat.title}
+            </NavLink>
+          ))}
         </nav>
         <nav aria-label="Публікації">
           <h2>Публікації</h2>
           {reviews.loading && !reviews.data && <p role="status">Завантаження…</p>}
           {reviews.error && <p role="alert">{reviews.error}</p>}
           {reviews.data?.length === 0 && <p>Публікацій поки немає</p>}
-          {reviews.data?.map((review) => <NavLink key={review.review_id} to={`/reviews/${review.review_id}`}>{review.title}</NavLink>)}
+          {reviews.data?.map((review) => (
+            <NavLink key={review.review_id} to={`/reviews/${review.review_id}`}>
+              {review.title}
+            </NavLink>
+          ))}
         </nav>
       </aside>
       <main className="content island">

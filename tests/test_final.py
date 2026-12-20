@@ -1,12 +1,18 @@
+"""
+Інтеграційні перевірки спільного сервера, RAG, захисту та збереження стану.
+"""
+
 import json
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 from fastapi.testclient import TestClient
 from fastmcp import Client
+from langchain_core.language_models import BaseChatModel
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
-from langchain_core.runnables import RunnableLambda
+from langchain_core.runnables import RunnableConfig, RunnableLambda
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.types import Command
 
@@ -113,13 +119,23 @@ async def test_mcp_catalog_and_prompt():
 @pytest.mark.asyncio
 async def test_search_knowledge_over_mcp(monkeypatch):
     monkeypatch.setattr(
-        mcp_tools, "query_knowledge", lambda query: [{"text": query, "source": "test"}]
+        mcp_tools,
+        "query_knowledge",
+        lambda query: [
+            {
+                "id": "test-rule",
+                "text": query,
+                "source": "test",
+                "section": "test-section",
+            }
+        ],
     )
     async with Client(server.mcp) as client:
         result = await client.call_tool(
             "search_knowledge", {"query": "Відтворюваність"}
         )
-    assert result.data[0]["source"] == "test"
+
+    assert result.structured_content["result"][0]["source"] == "test"
 
 
 def test_knowledge_reuses_vectors_and_returns_sources(tmp_path):
@@ -127,18 +143,18 @@ def test_knowledge_reuses_vectors_and_returns_sources(tmp_path):
         def __init__(self):
             self.batches = []
 
-        def embed_documents(self, texts):
+        def embed_documents(self, texts: list[str]) -> list[list[float]]:
             self.batches.append(texts)
             return [[1.0, float(index + 1), 0.5] for index, _ in enumerate(texts)]
 
-        def embed_query(self, query):
+        def embed_query(self, text: str) -> list[float]:
             return [1.0, 1.0, 0.5]
 
     embeddings = Embeddings()
     first = search_knowledge("Відтворюваність", tmp_path, embeddings)
     second = search_knowledge("Цитування", tmp_path, embeddings)
     assert len(first) == len(second) == 3
-    assert all({"id", "text", "source", "section"} <= item.keys() for item in first)
+    assert all(item.id and item.text and item.source and item.section for item in first)
     assert len(embeddings.batches) == 1
     assert len(embeddings.batches[0]) == len(GUIDE)
 
@@ -152,9 +168,9 @@ def test_site_publication_and_markdown_safety():
             "# Огляд\n<script>alert(1)</script>\n[link](javascript:alert(1))",
         )
     )
-    asyncio.run(reviews.publish_review(draft["review_id"], True))
+    asyncio.run(reviews.publish_review(draft.review_id, True))
     with TestClient(server.app) as client:
-        response = client.get("/api/reviews/" + draft["review_id"])
+        response = client.get("/api/reviews/" + draft.review_id)
         assert response.status_code == 200
         html = response.json()["html"]
         assert "<h1>Огляд</h1>" in html
@@ -169,12 +185,14 @@ async def test_publication_url_and_edited_text(monkeypatch):
     monkeypatch.setattr(common, "MCP_URL", server.mcp)
     draft = await reviews.save_review("Edited", "old")
     result = await common.publish(
-        draft["review_id"], {"action": "edit", "content": "# New"}
+        draft.review_id, {"action": "edit", "content": "# New"}
     )
-    assert json.loads(result).endswith("/reviews/" + draft["review_id"])
-    assert reviews.get_review(draft["review_id"], "published")["content"] == "# New"
+    assert json.loads(result).endswith("/reviews/" + draft.review_id)
+    stored_review = reviews.get_review(draft.review_id, "published")
+    assert stored_review is not None
+    assert stored_review.content == "# New"
     with TestClient(server.app) as client:
-        response = client.get("/api/reviews/" + draft["review_id"])
+        response = client.get("/api/reviews/" + draft.review_id)
         assert response.status_code == 200
         assert "<h1>New</h1>" in response.json()["html"]
 
@@ -183,12 +201,11 @@ async def test_publication_url_and_edited_text(monkeypatch):
 async def test_approval_publishes_saved_text_without_replacing_it(monkeypatch):
     monkeypatch.setattr(common, "MCP_URL", server.mcp)
     draft = await reviews.save_review("Original", "Точний текст чернетки")
-    result = await common.publish(draft["review_id"], True)
-    assert json.loads(result).endswith("/reviews/" + draft["review_id"])
-    assert (
-        reviews.get_review(draft["review_id"], "published")["content"]
-        == draft["content"]
-    )
+    result = await common.publish(draft.review_id, True)
+    assert json.loads(result).endswith("/reviews/" + draft.review_id)
+    stored_review = reviews.get_review(draft.review_id, "published")
+    assert stored_review is not None
+    assert stored_review.content == draft.content
 
 
 @pytest.mark.parametrize(
@@ -216,6 +233,7 @@ def test_rate_limit_window_and_sessions(monkeypatch):
     limiter.check("one")
     with pytest.raises(PermissionError):
         limiter.check("one")
+
     limiter.check("two")
     now[0] = 60
     limiter.check("one")
@@ -251,7 +269,7 @@ async def test_planner_executor_replanner_cycle():
             "messages": [*state["messages"], AIMessage(content="Результат перевірки")]
         }
 
-    analysis = build_analysis(Model(), RunnableLambda(execute))
+    analysis = build_analysis(cast(BaseChatModel, Model()), RunnableLambda(execute))
     result = await analysis.ainvoke({"messages": [("user", "FastRP")]})
     assert len(executed) == 2
     assert "Перевір обмеження" in executed[1]
@@ -305,11 +323,13 @@ async def test_sqlite_resume_after_reopening(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(common, "MCP_URL", server.mcp)
     database = str(tmp_path / "state.db")
-    config = {"configurable": {"thread_id": "persistent"}}
+    config: RunnableConfig = {"configurable": {"thread_id": "persistent"}}
     calls = []
 
     async def publish(review_id, approved):
-        calls.append(reviews.get_review(review_id, "draft")["content"])
+        stored_review = reviews.get_review(review_id, "draft")
+        assert stored_review is not None
+        calls.append(stored_review.content)
         return "published"
 
     monkeypatch.setattr(main_langchain, "publish", publish)
@@ -318,9 +338,11 @@ async def test_sqlite_resume_after_reopening(tmp_path, monkeypatch):
         result = await graph.ainvoke({"messages": [("user", "FastRP")]}, config)
         assert result["__interrupt__"]
     # Нова connection і новий граф: LLM більше не має жодної відповіді.
+
     async with AsyncSqliteSaver.from_conn_string(database) as saver:
         graph = main_langchain.build_graph(model, saver, planned=False)
         result = await graph.ainvoke(Command(resume=True), config)
+
     assert result["publication"] == "published"
     assert calls == ["Збережений огляд"]
 
@@ -366,8 +388,16 @@ async def test_plain_answer_has_no_draft_or_approval():
     assert not result.get("__interrupt__")
     assert result["publication"] == ""
     assert result["content"] == "Пояснення [EMAIL] файл"
-    with reviews.database() as connection:
-        assert connection.execute("SELECT COUNT(*) FROM reviews").fetchone()[0] == 0
+    from sqlalchemy import func, select
+
+    from backend.database import reviews_table, transaction
+
+    with transaction() as connection:
+        count = connection.execute(
+            select(func.count()).select_from(reviews_table)
+        ).scalar_one()
+
+    assert count == 0
 
 
 def test_crewai_plain_answer_does_not_request_publication(monkeypatch, capsys):

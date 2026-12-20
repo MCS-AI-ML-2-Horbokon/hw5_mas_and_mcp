@@ -1,15 +1,38 @@
+"""
+Налаштування LangSmith та збереження метрик часу й використання токенів.
+"""
+
 import json
 import os
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from time import perf_counter
+from typing import Any, Literal, cast
+
+from langsmith import traceable
 
 from config import MODEL
 
 
-def setup_tracing():
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
+def traced[F: Callable[..., Any]](*, name: str, run_type: Literal["chain", "tool"] = "chain") -> Callable[[F], F]:
+    """
+    Зберігає сигнатуру функції: тип traceable з langsmith_extra некоректний для ty.
+    """
+
+    def decorate(function: F) -> F:
+        """
+        Застосовує стандартний LangSmith-декоратор без зміни runtime-поведінки.
+        """
+        return cast(F, traceable(name=name, run_type=run_type)(function))  # ty:ignore[invalid-return-type]
+
+    return decorate
+
+
+def setup_tracing() -> None:
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if callable(reconfigure):
+        reconfigure(encoding="utf-8")
 
     os.environ.setdefault("LANGSMITH_PROJECT", "homework-4")
     os.environ.setdefault("LANGSMITH_ENDPOINT", "https://eu.api.smith.langchain.com")
@@ -18,7 +41,7 @@ def setup_tracing():
     )
 
 
-def save_metrics(framework: str, started: float, usage: dict):
+def save_metrics(framework: str, started: float, usage: dict[str, int]) -> None:
     target = Path("results")
     target.mkdir(exist_ok=True)
     metrics = {

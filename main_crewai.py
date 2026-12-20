@@ -1,3 +1,7 @@
+"""
+Консольний запуск CrewAI та інтерактивне підтвердження публікації рев’ю.
+"""
+
 import argparse
 import asyncio
 from time import perf_counter
@@ -20,10 +24,10 @@ def run_test(question=DEFAULT_QUESTION):
     if draft is None:
         print(content)
     else:
-        print(draft["content"])
-        print(draft["url"])
+        print(draft.content)
+        print(draft.url)
         approved = asyncio.run(confirm_publication())
-        print(asyncio.run(publish(draft["review_id"], approved)))
+        print(asyncio.run(publish(draft.review_id, approved)))
 
 
 if __name__ == "__main__":

@@ -1,3 +1,7 @@
+"""
+Збірка Vite-фронтенду та запуск спільного сервера однією командою.
+"""
+
 import runpy
 import shutil
 import subprocess
@@ -10,6 +14,7 @@ def main():
     npm = shutil.which("npm.cmd" if sys.platform == "win32" else "npm")
     if npm is None:
         sys.exit("Не знайдено npm. Встановіть Node.js і додайте його до PATH.")
+
     subprocess.run(
         [npm, "--prefix", "frontend", "run", "build"],
         cwd=root,

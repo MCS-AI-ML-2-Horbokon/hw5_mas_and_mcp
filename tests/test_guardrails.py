@@ -1,3 +1,7 @@
+"""
+Перевірки injection, PII, локальних шляхів і збереження наукових URL та DOI.
+"""
+
 import pytest
 
 from guardrails import authorize, check_input, redact_pii

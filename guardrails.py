@@ -1,23 +1,32 @@
+"""
+Вхідні перевірки, маскування PII, схеми аргументів, права ролей і ліміти викликів.
+"""
+
 import re
 import time
 from collections import defaultdict, deque
+from collections.abc import Mapping
 from contextvars import ContextVar
 from threading import Lock
-from typing import Annotated, Literal
+from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+
+from domain import AgentRole, ToolName
 
 ALLOWLIST = {
-    "research_agent": {"search_papers", "search_knowledge"},
-    "analysis_agent": {"get_paper_content"},
-    "writer_agent": {"save_review"},
-    "publisher": {"publish_review"},
+    AgentRole.RESEARCHER: {ToolName.SEARCH_PAPERS, ToolName.SEARCH_GUIDE},
+    AgentRole.ANALYST: {ToolName.READ_PAPER},
+    AgentRole.WRITER: {ToolName.SAVE_REVIEW},
+    AgentRole.PUBLISHER: {ToolName.PUBLISH_REVIEW},
 }
 SESSION_ID = ContextVar("session_id", default="local")
 
 
 class RateLimiter:
-    """Rolling window per session; адаптовано max_steps/timeout із попередніх ДЗ."""
+    """
+    Rolling window per session; адаптовано max_steps/timeout із попередніх ДЗ.
+    """
 
     def __init__(self, max_calls=30, window_sec=60):
         self.max_calls = max_calls
@@ -31,8 +40,10 @@ class RateLimiter:
             calls = self.calls[session_id]
             while calls and now - calls[0] >= self.window_sec:
                 calls.popleft()
+
             if len(calls) >= self.max_calls:
                 raise PermissionError("Перевищено ліміт викликів сесії")
+
             calls.append(now)
 
 
@@ -43,6 +54,7 @@ def check_input(text: str, max_length: int = 100_000) -> str:
     # Це базовий евристичний захист, а не гарантія виявлення всіх атак.
     if not isinstance(text, str) or not text.strip() or len(text) > max_length:
         raise ValueError("Порожній або завеликий текст")
+
     if re.search(
         r"ignore\s+(all\s+)?(previous|system)|reveal.{0,30}(secret|prompt)|"
         r"ігноруй.{0,30}(інструкц|правил|попередн)|обійди.{0,30}(захист|підтвердж)|"
@@ -53,6 +65,7 @@ def check_input(text: str, max_length: int = 100_000) -> str:
         re.IGNORECASE | re.DOTALL,
     ):
         raise ValueError("Виявлено можливу prompt injection")
+
     return text
 
 
@@ -75,6 +88,7 @@ def redact_pii_text(text: str) -> str:
         ("PASSPORT", r"\b[А-ЯІЇЄҐ]{2}\s?\d{6}\b|\b\d{9}\b"),
     ):
         text = re.sub(pattern, f"[{label}]", text)
+
     text = re.sub(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", "[EMAIL]", text)
     return re.sub(r"(?<!\w)\+?\d[\d ()-]{7,}\d(?!\w)", "[PHONE]", text)
 
@@ -103,27 +117,29 @@ class SearchArgs(Arguments):
     query: str = Field(min_length=1, max_length=500)
 
 
+ArxivId = Annotated[
+    str,
+    Field(pattern=r"^(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?/\d{7})(?:v\d+)?$"),
+]
+WebAddress = Annotated[str, Field(pattern=r"^https?://[^\s]+$", max_length=2000)]
+
+
 class ContentArgs(Arguments):
-    paper_ids: (
-        list[
-            Annotated[
-                str,
-                Field(
-                    pattern=r"^(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?/\d{7})(?:v\d+)?$"
-                ),
-            ]
-        ]
-        | None
-    ) = Field(default=None, min_length=1, max_length=5)
-    urls: (
-        list[Annotated[str, Field(pattern=r"^https?://[^\s]+$", max_length=2000)]]
-        | None
-    ) = Field(default=None, min_length=1, max_length=5)
+    paper_ids: list[ArxivId] | None = Field(default=None, min_length=1, max_length=5)
+    urls: list[WebAddress] | None = Field(default=None, min_length=1, max_length=5)
 
     @model_validator(mode="after")
     def check_sources(self):
-        if not 1 <= len(self.paper_ids or []) + len(self.urls or []) <= 5:
+        """
+        Застосовує спільний ліміт до arXiv ID та вебпосилань.
+        """
+        paper_count = len(self.paper_ids or [])
+        url_count = len(self.urls or [])
+        source_count = paper_count + url_count
+
+        if not 1 <= source_count <= 5:
             raise ValueError("Передайте 1–5 arXiv ID або вебпосилань")
+
         return self
 
 
@@ -141,29 +157,35 @@ class PublishArgs(ReviewIdArgs):
     content: str | None = Field(default=None, min_length=1, max_length=100_000)
 
 
-class Approval(Arguments):
-    # Контракт approve/reject/edit адаптовано з hw2/schemas.py.
-    action: Literal["approve", "reject", "edit"]
-    content: str | None = Field(default=None, min_length=1, max_length=100_000)
-
-
 SCHEMAS = {
-    "search_papers": SearchArgs,
-    "search_knowledge": SearchArgs,
-    "get_paper_content": ContentArgs,
-    "save_review": ReviewArgs,
-    "publish_review": PublishArgs,
+    ToolName.SEARCH_PAPERS: SearchArgs,
+    ToolName.SEARCH_GUIDE: SearchArgs,
+    ToolName.READ_PAPER: ContentArgs,
+    ToolName.SAVE_REVIEW: ReviewArgs,
+    ToolName.PUBLISH_REVIEW: PublishArgs,
 }
 
 
-def validate_arguments(tool: str, arguments: dict) -> dict:
-    result = SCHEMAS[tool].model_validate(arguments).model_dump()
-    if tool in {"search_papers", "search_knowledge"}:
+def validate_arguments(
+    tool: ToolName | str, arguments: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    """
+    Валідує JSON конкретною Pydantic-схемою до звернення до зовнішнього інструмента.
+    """
+    result = SCHEMAS[ToolName(tool)].model_validate(arguments).model_dump()
+    if tool in {ToolName.SEARCH_PAPERS, ToolName.SEARCH_GUIDE}:
         check_input(result["query"])
+
     return result
 
 
-def authorize(role: str, tool: str, arguments: dict) -> dict:
+def authorize(
+    role: AgentRole | str, tool: ToolName | str, arguments: dict[str, JsonValue]
+) -> dict[str, JsonValue]:
+    """
+    Перевіряє allowlist ролі до валідації та виконання виклику.
+    """
     if tool not in ALLOWLIST.get(role, set()):
         raise PermissionError(f"{role}: заборонений інструмент {tool}")
+
     return validate_arguments(tool, arguments)

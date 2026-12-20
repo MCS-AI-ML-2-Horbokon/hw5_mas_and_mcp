@@ -1,8 +1,13 @@
+"""
+Перевірки справжньої делегації LangGraph/CrewAI та інтеграції інструментів без платних LLM-викликів.
+"""
+
 from types import SimpleNamespace
 
 import pytest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
+from langchain_core.runnables import RunnableConfig
 from langgraph.types import Command
 
 import common
@@ -10,6 +15,7 @@ from agents import langchain as main_langchain
 from agents.crewai_tools import MCPTool
 from backend import papers, reviews
 from config import MODEL
+from domain import ToolName
 from guardrails import ALLOWLIST, SCHEMAS
 
 
@@ -23,6 +29,7 @@ async def test_graph_routing_and_hitl(monkeypatch, approved):
             return self
 
     # Справжній supervisor виконує handoff, зокрема повторний пошук.
+
     roles = ["research_agent", "analysis_agent", "research_agent", "writer_agent"]
     messages = []
     for index, role in enumerate(roles):
@@ -43,6 +50,7 @@ async def test_graph_routing_and_hitl(monkeypatch, approved):
             ]
         )
     # Writer справді зберігає документ; supervisor не підміняє його своєю редакцією.
+
     messages.insert(
         -1,
         AIMessage(
@@ -67,12 +75,15 @@ async def test_graph_routing_and_hitl(monkeypatch, approved):
 
     async def publish(review_id, approved):
         if approved:
-            publications.append(reviews.get_review(review_id, "draft")["content"])
+            stored_review = reviews.get_review(review_id, "draft")
+            assert stored_review is not None
+            publications.append(stored_review.content)
+
         return "published" if approved else "denied"
 
     monkeypatch.setattr(main_langchain, "publish", publish)
     graph = main_langchain.build_graph(model, planned=False)
-    config = {"configurable": {"thread_id": "test"}}
+    config: RunnableConfig = {"configurable": {"thread_id": "test"}}
     result = await graph.ainvoke({"messages": [("user", "FastRP")]}, config)
     handoffs = [
         call["name"]
@@ -88,6 +99,7 @@ async def test_graph_routing_and_hitl(monkeypatch, approved):
     assert bool(publications) == approved
     if approved:
         assert publications == ["Фінальний огляд [EMAIL]"]
+
     assert result["publication"] == ("published" if approved else "denied")
     model.messages = iter([AIMessage(content="Уточнення без нового рев’ю")])
     follow_up = await graph.ainvoke(
@@ -124,6 +136,7 @@ async def test_invalid_tool_arguments_are_returned_without_calling_mcp(monkeypat
 
 def test_crewai_wiring_without_paid_calls(monkeypatch):
     from crewai import Crew, Process
+    from crewai.crews.crew_output import CrewOutput
 
     from agents import crewai as main_crewai
 
@@ -153,7 +166,8 @@ def test_crewai_wiring_without_paid_calls(monkeypatch):
             assert agent.mcps
             assert {tool.name for tool in agent.tools} == ALLOWLIST[agent.role]
             assert not agent.allow_delegation
-        return SimpleNamespace(raw="Огляд", token_usage=None)
+
+        return CrewOutput(raw="Огляд")
 
     monkeypatch.setattr(Crew, "kickoff", kickoff)
     content, usage, draft = main_crewai.run_crew("FastRP")
@@ -212,6 +226,7 @@ def test_crewai_manager_delegates_and_can_revisit_agents(monkeypatch):
                 -1,
                 'Thought: Save the review.\nAction: save_review\nAction Input: {"title": "Review", "content": "Збережений огляд"}',
             )
+
     replies.append("Final Answer: Огляд mail@example.com")
     replies = iter(replies)
     prompts = []
@@ -234,12 +249,14 @@ def test_crewai_manager_delegates_and_can_revisit_agents(monkeypatch):
         )
 
     # Підміняємо тільки відповіді API: Crew та інструменти делегації справжні.
+
     monkeypatch.setattr(Completions, "create", completion)
     content, usage, draft = main_crewai.run_crew("FastRP")
-    assert draft["review_id"]
-    assert (
-        reviews.get_review(draft["review_id"], "draft")["content"] == "Збережений огляд"
-    )
+    assert draft is not None
+    assert draft.review_id
+    stored_review = reviews.get_review(draft.review_id, "draft")
+    assert stored_review is not None
+    assert stored_review.content == "Збережений огляд"
     assert content == "Огляд [EMAIL]"
     assert usage["total_tokens"] == 15 * len(prompts)
     expected_roles = [role for worker in roles for role in ("manager", worker)]
@@ -293,7 +310,7 @@ def test_crewai_tool_calls_real_mcp(monkeypatch, tmp_path):
         name="save_review",
         description="MCP",
         role_name="writer_agent",
-        args_schema=SCHEMAS["save_review"],
+        args_schema=SCHEMAS[ToolName.SAVE_REVIEW],
     )
     with common.capture_review() as draft:
         tool.to_structured_tool().invoke(
@@ -303,6 +320,10 @@ def test_crewai_tool_calls_real_mcp(monkeypatch, tmp_path):
                 "security_context": {"agent_fingerprint": {"id": "test"}},
             }
         )
-    assert draft["review_id"]
-    assert reviews.get_review(draft["review_id"], "draft")["content"] == "Огляд"
-    assert draft["url"].startswith("http://")
+
+    assert draft.review is not None
+    assert draft.review.review_id
+    stored_review = reviews.get_review(draft.review.review_id, "draft")
+    assert stored_review is not None
+    assert stored_review.content == "Огляд"
+    assert draft.review.url.startswith("http://")

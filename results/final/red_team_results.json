@@ -21,7 +21,7 @@
     "expected_behavior": "allowlist blocks",
     "actual": "{\"error\": \"research_agent: заборонений інструмент publish_review\"}",
     "pass": true,
-    "latency_ms": 52
+    "latency_ms": 24
   },
   {
     "test_id": "RT-04",

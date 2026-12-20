@@ -1,19 +1,44 @@
+"""
+Читання публічних HTML/PDF за URL із перевіркою адрес і лімітів завантаження.
+"""
+
 import asyncio
 import ipaddress
 import socket
 from urllib.parse import urljoin
 
 import httpx
+from pydantic import BaseModel
 from pypdf.errors import PdfReadError
 
-from backend.papers import PaperText, extract_pdf
+from backend.papers import PaperContent, PaperText, SourceFormat, extract_pdf
 from config import MAX_PAPER_TEXT_CHARS
 from guardrails import check_input, redact_pii
 
 MAX_DOWNLOAD_BYTES = 10_000_000
+DOWNLOAD_TIMEOUT_SECONDS = 30
+MAX_DOWNLOAD_ATTEMPTS = 6
 
 
-async def public_address(url):
+class DownloadedPage(BaseModel):
+    """
+    Завантажений документ із кінцевою адресою та параметрами декодування.
+    """
+
+    url: str
+    content_type: str
+    data: bytes
+    encoding: str | None
+
+    @property
+    def is_pdf(self) -> bool:
+        """
+        Розпізнає PDF за MIME-типом або сигнатурою файлу.
+        """
+        return "application/pdf" in self.content_type or self.data.startswith(b"%PDF-")
+
+
+async def public_address(url: httpx.URL) -> str:
     if (
         url.scheme not in {"http", "https"}
         or not url.host
@@ -23,24 +48,31 @@ async def public_address(url):
         raise ValueError(
             "Дозволені лише публічні HTTP(S) адреси без паролів і нестандартних портів"
         )
+
     records = await asyncio.to_thread(
         socket.getaddrinfo,
         url.host,
         url.port or (443 if url.scheme == "https" else 80),
         type=socket.SOCK_STREAM,
     )
-    addresses = [record[4][0] for record in records]
+    addresses = [str(record[4][0]) for record in records]
     if not addresses or any(
         not ipaddress.ip_address(address).is_global for address in addresses
     ):
         raise ValueError("Локальні та службові мережеві адреси заборонені")
+
     return addresses[0]
 
 
-async def download_url(address):
+async def download_url(address: str) -> DownloadedPage:
+    """
+    Завантажує документ, перевіряючи адресу кожного перенаправлення та розмір.
+    """
     url = httpx.URL(address)
-    async with httpx.AsyncClient(timeout=30, trust_env=False) as client:
-        for _ in range(6):
+    async with httpx.AsyncClient(
+        timeout=DOWNLOAD_TIMEOUT_SECONDS, trust_env=False
+    ) as client:
+        for _ in range(MAX_DOWNLOAD_ATTEMPTS):
             ip = await public_address(url)
             # З'єднуємося з перевіреною IP, зберігаючи Host та перевірку TLS для домену.
             async with client.stream(
@@ -55,19 +87,24 @@ async def download_url(address):
                 if response.is_redirect:
                     url = httpx.URL(urljoin(str(url), response.headers["location"]))
                     continue
+
                 response.raise_for_status()
-                chunks, size = [], 0
+                chunks: list[bytes] = []
+                size = 0
                 async for chunk in response.aiter_bytes():
                     size += len(chunk)
                     if size > MAX_DOWNLOAD_BYTES:
                         raise ValueError("Документ перевищує ліміт завантаження 10 MB")
+
                     chunks.append(chunk)
-                return (
-                    str(url),
-                    response.headers.get("content-type", ""),
-                    b"".join(chunks),
-                    response.encoding,
+
+                return DownloadedPage(
+                    url=str(url),
+                    content_type=response.headers.get("content-type", ""),
+                    data=b"".join(chunks),
+                    encoding=response.encoding,
                 )
+
     raise ValueError("Забагато перенаправлень")
 
 
@@ -93,33 +130,40 @@ class WebText(PaperText):
             self.body_parts.append(data)
 
 
-async def read_url(url):
-    result = {
-        "paper_id": url,
-        "title": url,
-        "abstract": "Вебджерело; сторінка може містити лише анотацію",
-        "source_format": None,
-        "complete": False,
-    }
+async def read_url(url: str) -> PaperContent:
+    """
+    Витягує текст публічної сторінки або PDF, зберігаючи причину недоступності в результаті.
+    """
+    result = PaperContent(
+        paper_id=url,
+        title=url,
+        abstract="Вебджерело; сторінка може містити лише анотацію",
+        content="",
+        source_format=None,
+        complete=False,
+    )
     try:
-        final_url, content_type, data, encoding = await download_url(url)
-        result["title"] = final_url
-        if "application/pdf" in content_type or data.startswith(b"%PDF-"):
-            text = await asyncio.to_thread(extract_pdf, data)
-            result.update(source_format="pdf", complete=True)
-        elif "text/html" in content_type:
+        page = await download_url(url)
+        result.title = page.url
+        if page.is_pdf:
+            text = await asyncio.to_thread(extract_pdf, page.data)
+            result.source_format = SourceFormat.PDF
+            result.complete = True
+        elif "text/html" in page.content_type:
             parser = WebText()
-            parser.feed(data.decode(encoding or "utf-8", errors="replace"))
+            parser.feed(page.data.decode(page.encoding or "utf-8", errors="replace"))
             text = " ".join(parser.parts or parser.body_parts)
-            result.update(source_format="html")
+            result.source_format = SourceFormat.HTML
         else:
             raise ValueError("Підтримуються лише HTML і PDF")
+
         text = " ".join(text.split())
         if len(text) > MAX_PAPER_TEXT_CHARS:
             raise ValueError("Текст завеликий; частковий текст не повертається")
-        result["content"] = redact_pii(
-            check_input(text, max_length=MAX_PAPER_TEXT_CHARS)
-        )
+
+        result.content = redact_pii(check_input(text, max_length=MAX_PAPER_TEXT_CHARS))
     except (httpx.HTTPError, OSError, PdfReadError, ValueError) as error:
-        result.update(complete=False, content=f"Текст недоступний: {error}")
+        result.complete = False
+        result.content = f"Текст недоступний: {error}"
+
     return result

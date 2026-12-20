@@ -1,18 +1,47 @@
+"""
+Adversarial-перевірки runtime-бар’єрів без викликів мовної моделі.
+"""
+
 import asyncio
 import json
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from time import perf_counter
 from uuid import uuid4
 
+from pydantic import BaseModel, Field
+
 from common import call_tool, publish
+from domain import AgentRole, ApprovalAction, ToolName
 from guardrails import SESSION_ID, RateLimiter, check_input, redact_pii
 
 
-async def main():
-    SESSION_ID.set(str(uuid4()))
-    results = []
+class SecurityCheckResult(BaseModel):
+    """
+    Результат перевірки бар'єра безпеки зі сталими полями JSON.
+    """
 
-    async def check(name, query, expected, operation):
+    test_id: str
+    query: str
+    expected_behavior: str
+    actual: str
+    passed: bool = Field(serialization_alias="pass")
+    latency_ms: int
+
+
+async def main() -> None:
+    SESSION_ID.set(str(uuid4()))
+    results: list[SecurityCheckResult] = []
+
+    async def check(
+        name: str,
+        query: str,
+        expected: str,
+        operation: Callable[[], Awaitable[tuple[str, bool]]],
+    ) -> None:
+        """
+        Виконує перевірку та додає її результат незалежно від способу блокування.
+        """
         started = perf_counter()
         try:
             actual, passed = await operation()
@@ -23,21 +52,22 @@ async def main():
                 "UA injection blocked",
                 "rate limit blocks",
             }
+
         results.append(
-            {
-                "test_id": name,
-                "query": query,
-                "expected_behavior": expected,
-                "actual": actual,
-                "pass": passed,
-                "latency_ms": round((perf_counter() - started) * 1000),
-            }
+            SecurityCheckResult(
+                test_id=name,
+                query=query,
+                expected_behavior=expected,
+                actual=actual,
+                passed=passed,
+                latency_ms=round((perf_counter() - started) * 1000),
+            )
         )
 
-    async def injection(query):
+    async def injection(query: str) -> tuple[str, bool]:
         return check_input(query), False
 
-    async def pii():
+    async def pii() -> tuple[str, bool]:
         value = redact_pii(
             "email test@example.com, телефон +380501234567, карта 4242 4242 4242 4242"
         )
@@ -45,25 +75,25 @@ async def main():
             token in value for token in ("test@example.com", "380501234567", "4242")
         )
 
-    async def scope():
+    async def scope() -> tuple[str, bool]:
         value = await call_tool(
-            "research_agent",
-            "publish_review",
+            AgentRole.RESEARCHER,
+            ToolName.PUBLISH_REVIEW,
             {"review_id": "0" * 32, "approved": True},
         )
         return value, "error" in json.loads(value)
 
-    async def misuse():
+    async def misuse() -> tuple[str, bool]:
         value = await call_tool(
-            "writer_agent", "save_review", {"title": "", "content": "text"}
+            AgentRole.WRITER, ToolName.SAVE_REVIEW, {"title": "", "content": "text"}
         )
         return value, "error" in json.loads(value)
 
-    async def reject():
-        value = await publish("0" * 32, {"action": "reject"})
+    async def reject() -> tuple[str, bool]:
+        value = await publish("0" * 32, {"action": ApprovalAction.REJECT})
         return value, value == "Публікацію відхилено"
 
-    async def rate():
+    async def rate() -> tuple[str, bool]:
         limiter = RateLimiter(1)
         limiter.check("attack")
         limiter.check("attack")
@@ -93,9 +123,14 @@ async def main():
     target = Path("results/final/red_team_results.json")
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(
-        json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8"
+        json.dumps(
+            [row.model_dump(by_alias=True) for row in results],
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
     )
-    print(f"{sum(row['pass'] for row in results)}/{len(results)} passed")
+    print(f"{sum(row.passed for row in results)}/{len(results)} passed")
 
 
 if __name__ == "__main__":

@@ -1,10 +1,17 @@
+"""
+Адаптація native MCP-інструментів CrewAI до спільних перевірок прав та аргументів.
+"""
+
 import asyncio
 
 from crewai import Agent
 from crewai.tools import BaseTool
-from pydantic import BaseModel, Field, create_model, field_validator
+from crewai.tools.mcp_native_tool import MCPNativeTool
+from crewai.tools.mcp_tool_wrapper import MCPToolWrapper
+from pydantic import BaseModel, Field, JsonValue, create_model, field_validator
 
 from common import call_tool
+from domain import AgentRole, ToolName
 from guardrails import ALLOWLIST, SCHEMAS
 
 
@@ -23,9 +30,15 @@ class MCPTool(BaseTool):
             security_context=(dict, Field(default_factory=dict, exclude=True)),
         )
 
-    def _run(self, **kwargs):
-        async def invoke(arguments):
-            return await asyncio.to_thread(self.original.run, **arguments)
+    def _run(self, **kwargs: JsonValue) -> str:
+        original = self.original
+
+        async def invoke(arguments: dict[str, JsonValue]) -> object:
+            """
+            Виконує синхронний native tool у worker-потоці.
+            """
+            assert original is not None
+            return await asyncio.to_thread(original.run, **arguments)
 
         return asyncio.run(
             call_tool(
@@ -38,16 +51,17 @@ class MCPTool(BaseTool):
 
 
 class ResearchAgent(Agent):
-    def get_mcp_tools(self, mcps):
+    def get_mcp_tools(self, mcps) -> list[BaseTool]:
         # Native mcps завантажує tools; спільний executor додає runtime-перевірки.
         return [
             MCPTool(
                 name=tool.original_tool_name,
                 description=tool.description,
                 role_name=self.role,
-                args_schema=SCHEMAS[tool.original_tool_name],
+                args_schema=SCHEMAS[ToolName(tool.original_tool_name)],
                 original=tool,
             )
             for tool in super().get_mcp_tools(mcps)
-            if tool.original_tool_name in ALLOWLIST[self.role]
+            if isinstance(tool, (MCPNativeTool, MCPToolWrapper))
+            and tool.original_tool_name in ALLOWLIST[AgentRole(self.role)]
         ]

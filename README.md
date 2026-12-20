@@ -62,9 +62,10 @@ uv run --env-file .env main_langchain.py --thread-id research --resume
 
 LangGraph `create_supervisor` сам делегує роботу трьом спеціалістам: досліднику, аналітику та автору. Дослідник виконує пошук і Agentic RAG у ChromaDB; аналітик використовує Plan-and-Execute із переплануванням; автор зберігає чернетку. SQLite-checkpointer підтримує продовження діалогу та HITL через `interrupt` / `Command`. CrewAI реалізує той самий кейс через hierarchical manager.
 
-- `agents/` — команди LangGraph/CrewAI та цикл планування.
-- `backend/` — MCP, джерела, SQLite, чат і вебсервер.
+- `agents/` — команди LangGraph/CrewAI та цикл планування. `agents/service.py` виконує хід розмови й підтвердження публікації та повертає типізований `TurnResult`; CLI і HTTP лише обробляють введення та показують результат.
+- `backend/` — MCP, джерела, чат і вебсервер. `backend/database.py` містить SQLAlchemy Core-таблиці та транзакції для чатів і рев’ю; модулі `chats.py` і `reviews.py` виконують запити.
 - `frontend/` — Vite + React, темний інтерфейс Islands.
+- `domain.py` — доменні Pydantic-моделі та `StrEnum` для ролей, інструментів, статусів і рішень. Словники використовуються лише на межах JSON, SQLAlchemy та протоколів фреймворків.
 - `config.py`, `prompts.py` — спільні налаштування та промпти.
 - `common.py`, `guardrails.py` — контроль інструментів і публікації.
 - `trajectory_logger.py`, `observability.py` — події, метрики й трасування.
@@ -92,12 +93,15 @@ Resource `review://guide` — довідник правил огляду. Prompt
 | `chroma_db/` | Постійні вектори довідника |
 | `trajectory.json` | Траєкторія останнього запуску LangGraph з agent_name |
 
+SQLAlchemy працює з чинною схемою reviews.db без перетворення наявних даних. LangGraph-checkpointer керує agent_state.db через власний SQLite-механізм.
+
 Повторний пошук використовує збережені вектори. Текст запиту й нові фрагменти надсилаються embedding-провайдеру. Секрети й локальні бази не включаються в Git.
 
 ## Перевірки
 
 ```powershell
 uv run pytest -q
+uv run ty check .
 uv run red_team.py
 # Реальні API, за запущеного сервера:
 uv run --env-file .env evals.py --crew
@@ -128,7 +132,7 @@ LangSmith вмикається за наявності ключа, якщо `LAN
 
 ## Порівняння реалізацій
 
-Повторний прогін однакових запитів із поточним кодом; час не включає очікування рішення людини.
+Час і токени — з останнього живого прогону до структурного рефакторингу; очікування рішення людини не враховано. LOC оновлено для поточних модулів.
 
 | Запит | LangGraph, с | CrewAI, с | Токени LangGraph / CrewAI | Результат LangGraph / CrewAI |
 |---|---:|---:|---:|---|
@@ -138,7 +142,7 @@ LangSmith вмикається за наявності ключа, якщо `LAN
 
 | Показник | LangGraph | CrewAI |
 |---|---:|---:|
-| LOC специфічних модулів | 263 | 147 |
+| LOC специфічних модулів | 474 | 160 |
 | Контроль стану та HITL, 1–5 | 5 | 3 |
 | Зручність debugging, 1–5 | 4 | 2 |
 

@@ -1,10 +1,15 @@
+"""
+Промпти команд, правила безпеки та тексти меню підтвердження публікації.
+"""
+
 from config import ROOT
+from domain import AgentRole, ApprovalAction
 
 PUBLICATION_CONFIRMATION_PROMPT = "Що зробити з цим рев’ю?"
 PUBLICATION_CHOICES = [
-    ("Опублікувати", "approve"),
-    ("Відхилити публікацію", "reject"),
-    ("Відредагувати", "edit"),
+    ("Опублікувати", ApprovalAction.APPROVE),
+    ("Відхилити публікацію", ApprovalAction.REJECT),
+    ("Відредагувати", ApprovalAction.EDIT),
 ]
 PUBLICATION_MENU_HELP = "↑/↓ — вибір, Enter — підтвердження"
 EDITED_REVIEW_PATH_PROMPT = "Шлях до відредагованого Markdown-файлу: "
@@ -37,13 +42,13 @@ MANAGER_PROMPT = TEAM_PROMPT + (
 )
 
 ROLES = {
-    "research_agent": (
+    AgentRole.RESEARCHER: (
         "Знаходь джерела для запиту. Для методики оцінювання статей використовуй search_knowledge. "
         "Якщо потрібні статті, знайди до 5 через search_papers: короткий arXiv-запит, "
         "наприклад all:FastRP, точні ID, назви й анотації. Для звичайного питання не створюй рев'ю."
         " Якщо користувач дав вебпосилання, передай його аналітику; не підміняй це джерело пошуком в arXiv."
     ),
-    "analysis_agent": (
+    AgentRole.ANALYST: (
         "Перевір твердження через get_paper_content з точними arXiv ID без URL чи префікса. "
         "Для вебстатей передавай URL окремим аргументом urls, наприклад urls=['https://example.org/paper.pdf']. "
         "HTML-сторінка може бути анотацією, платним доступом або вимагати JavaScript: не видавай її за повну статтю. "
@@ -55,7 +60,7 @@ ROLES = {
         " Поверни нотатку з перевіреними даними для writer_agent, а не готове рев'ю. "
         "Повторне читання того самого ID не додає нових даних."
     ),
-    "writer_agent": (
+    AgentRole.WRITER: (
         "Для звичайного питання напиши відповідь без save_review. "
         "Лише на явний запит рев'ю/рецензії/письмового огляду підготуй документ за стилем нижче. "
         "Цільовий обсяг — 350–420 слів разом із заголовками й джерелами, щоб залишитися в межах 300–500. "

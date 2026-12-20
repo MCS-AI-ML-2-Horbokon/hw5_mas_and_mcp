@@ -1,117 +1,207 @@
-import json
-from contextlib import contextmanager
+"""
+Збереження розмов і подій дослідження через SQLAlchemy.
+"""
 
-from backend.reviews import database as review_database
+from sqlalchemy import (
+    Connection,
+    Select,
+    delete,
+    func,
+    insert,
+    literal_column,
+    select,
+    update,
+)
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+from backend.database import chats_table, events_table, transaction
+from domain import (
+    ChatEvent,
+    ChatMessage,
+    ChatRecord,
+    ChatSummary,
+    ChatTurnResponse,
+    MessageRole,
+)
+
+RECENT_EVENT_LIMIT = 100
 
 
-@contextmanager
-def database():
-    with review_database() as connection:
-        connection.execute(
-            "CREATE TABLE IF NOT EXISTS chats ("
-            "thread_id TEXT PRIMARY KEY, title TEXT NOT NULL, "
-            "messages TEXT NOT NULL DEFAULT '[]', draft TEXT, "
-            "busy INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', "
-            "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+def list_chats() -> list[ChatSummary]:
+    """
+    Повертає короткий список для бічної панелі, від новіших розмов до старіших.
+    """
+    query = select(chats_table.c.thread_id, chats_table.c.title).order_by(
+        chats_table.c.updated_at.desc(), literal_column("rowid").desc()
+    )
+
+    with transaction() as connection:
+        rows = connection.execute(query).mappings()
+        return [ChatSummary(**row) for row in rows]
+
+
+def _recent_events_query(thread_id: str) -> Select:
+    """
+    Вибирає лише останні події; часовий порядок відновлює читач результату.
+    """
+    return (
+        select(
+            events_table.c.id,
+            events_table.c.agent,
+            events_table.c.activity,
+            events_table.c.created_at,
         )
-        connection.execute(
-            "CREATE TABLE IF NOT EXISTS chat_events (id INTEGER PRIMARY KEY, "
-            "thread_id TEXT NOT NULL, agent TEXT NOT NULL, activity TEXT NOT NULL, "
-            "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
-        )
-        yield connection
+        .where(events_table.c.thread_id == thread_id)
+        .order_by(events_table.c.id.desc())
+        .limit(RECENT_EVENT_LIMIT)
+    )
 
 
-def list_chats():
-    with database() as connection:
-        return [
-            dict(row)
-            for row in connection.execute(
-                "SELECT thread_id, title FROM chats ORDER BY updated_at DESC, rowid DESC"
-            )
-        ]
+def get_chat(thread_id: str) -> ChatRecord | None:
+    """
+    Читає історію та події однією транзакцією; JSON декодує SQLAlchemy.
+    """
+    query = select(chats_table).where(chats_table.c.thread_id == thread_id)
 
+    with transaction() as connection:
+        row = connection.execute(query).mappings().first()
 
-def get_chat(thread_id):
-    with database() as connection:
-        row = connection.execute(
-            "SELECT * FROM chats WHERE thread_id = ?", (thread_id,)
-        ).fetchone()
-    if row is None:
-        return None
-    item = dict(row)
-    item["messages"] = json.loads(item["messages"])
-    item["draft"] = json.loads(item["draft"]) if item["draft"] else None
-    item["busy"] = bool(item["busy"])
-    with database() as connection:
-        item["events"] = [
-            dict(event)
-            for event in connection.execute(
-                "SELECT * FROM (SELECT id, agent, activity, created_at FROM chat_events "
-                "WHERE thread_id = ? ORDER BY id DESC LIMIT 100) ORDER BY id",
-                (thread_id,),
-            )
-        ]
+        if row is None:
+            return None
+
+        rows = connection.execute(_recent_events_query(thread_id)).mappings().all()
+        events = [ChatEvent(**event) for event in reversed(rows)]
+        item = ChatRecord(**row, events=events)
+
     return item
 
 
-def create(thread_id, title):
-    with database() as connection:
+def create(thread_id: str, title: str) -> None:
+    """
+    Створює порожній чат, щоб його можна було відкрити до відповіді агента.
+    """
+    statement = insert(chats_table).values(thread_id=thread_id, title=title)
+
+    with transaction() as connection:
+        connection.execute(statement)
+
+
+def remove(thread_id: str) -> None:
+    """
+    Видаляє історію чату та його події, зберігаючи незалежні огляди.
+    """
+    with transaction() as connection:
         connection.execute(
-            "INSERT INTO chats (thread_id, title) VALUES (?, ?)", (thread_id, title)
+            delete(events_table).where(events_table.c.thread_id == thread_id)
+        )
+        connection.execute(
+            delete(chats_table).where(chats_table.c.thread_id == thread_id)
         )
 
 
-def add_event(thread_id, agent, activity):
-    with database() as connection:
-        connection.execute(
-            "INSERT INTO chat_events (thread_id, agent, activity) VALUES (?, ?, ?)",
-            (thread_id, agent, activity),
+def add_event(thread_id: str, agent: str, activity: str) -> None:
+    """
+    Додає подію без текстів промптів і внутрішніх міркувань моделі.
+    """
+    statement = insert(events_table).values(
+        thread_id=thread_id, agent=agent, activity=activity
+    )
+
+    with transaction() as connection:
+        connection.execute(statement)
+
+
+def begin(thread_id: str, title: str) -> None:
+    """
+    Позначає початок ходу й очищає події попереднього ходу, зберігаючи історію.
+    """
+    create_chat = sqlite_insert(chats_table).values(thread_id=thread_id, title=title)
+    create_chat = create_chat.on_conflict_do_nothing(
+        index_elements=[chats_table.c.thread_id]
+    )
+    clear_events = delete(events_table).where(events_table.c.thread_id == thread_id)
+    mark_busy = (
+        update(chats_table)
+        .where(chats_table.c.thread_id == thread_id)
+        .values(busy=True, error="")
+    )
+
+    with transaction() as connection:
+        connection.execute(clear_events)
+        connection.execute(create_chat)
+        connection.execute(mark_busy)
+
+
+def _agent_message(result: ChatTurnResponse) -> ChatMessage:
+    """
+    Об’єднує відповідь і статус публікації, зберігаючи посилання окремо від Markdown.
+    """
+    draft_url = None
+
+    if result.draft:
+        draft_url = result.draft.url
+
+    response_parts = [result.content, result.publication]
+    response_text = "\n\n".join(part for part in response_parts if part)
+
+    return ChatMessage(
+        role=MessageRole.ASSISTANT,
+        content=response_text,
+        url=result.publication_url,
+        draft_url=draft_url,
+    )
+
+
+def _append_messages(
+    connection: Connection, thread_id: str, message: str, result: ChatTurnResponse
+) -> None:
+    """
+    Доповнює наявну історію парою повідомлень у межах зовнішньої транзакції.
+    """
+    query = select(chats_table.c.messages).where(chats_table.c.thread_id == thread_id)
+    stored_messages = connection.execute(query).scalar_one()
+    messages = [ChatMessage.model_validate(item) for item in stored_messages]
+    user_message = ChatMessage(role=MessageRole.USER, content=message)
+    messages = [*messages, user_message, _agent_message(result)]
+
+    serialized_messages = [
+        item.model_dump(mode="json", exclude_none=True) for item in messages
+    ]
+    serialized_draft = None
+
+    if result.draft:
+        serialized_draft = result.draft.model_dump(mode="json")
+
+    statement = (
+        update(chats_table)
+        .where(chats_table.c.thread_id == thread_id)
+        .values(
+            messages=serialized_messages,
+            draft=serialized_draft,
+            busy=False,
+            updated_at=func.current_timestamp(),
         )
+    )
+    connection.execute(statement)
 
 
-def begin(thread_id, title):
-    with database() as connection:
-        connection.execute("DELETE FROM chat_events WHERE thread_id = ?", (thread_id,))
-        connection.execute(
-            "INSERT OR IGNORE INTO chats (thread_id, title) VALUES (?, ?)",
-            (thread_id, title),
-        )
-        connection.execute(
-            "UPDATE chats SET busy = 1, error = '' WHERE thread_id = ?", (thread_id,)
-        )
+def finish(thread_id: str, message: str, result: ChatTurnResponse) -> None:
+    """
+    Атомарно зберігає завершений хід разом із поточною чернеткою.
+    """
+    with transaction() as connection:
+        _append_messages(connection, thread_id, message, result)
 
 
-def finish(thread_id, message, result):
-    with database() as connection:
-        row = connection.execute(
-            "SELECT messages FROM chats WHERE thread_id = ?", (thread_id,)
-        ).fetchone()
-        messages = json.loads(row["messages"]) + [
-            {"role": "user", "content": message},
-            {
-                "role": "assistant",
-                "content": "\n\n".join(
-                    filter(None, [result["content"], result["publication"]])
-                ),
-                "url": result["publication_url"],
-                "draft_url": result["draft"]["url"] if result["draft"] else None,
-            },
-        ]
-        connection.execute(
-            "UPDATE chats SET messages = ?, draft = ?, busy = 0, "
-            "updated_at = CURRENT_TIMESTAMP WHERE thread_id = ?",
-            (
-                json.dumps(messages, ensure_ascii=False),
-                json.dumps(result["draft"]),
-                thread_id,
-            ),
-        )
+def fail(thread_id: str, error: str) -> None:
+    """
+    Знімає ознаку зайнятості, не видаляючи попередню розмову та чернетку.
+    """
+    statement = (
+        update(chats_table)
+        .where(chats_table.c.thread_id == thread_id)
+        .values(busy=False, error=error)
+    )
 
-
-def fail(thread_id, error):
-    with database() as connection:
-        connection.execute(
-            "UPDATE chats SET busy = 0, error = ? WHERE thread_id = ?",
-            (error, thread_id),
-        )
+    with transaction() as connection:
+        connection.execute(statement)

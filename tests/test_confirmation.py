@@ -1,3 +1,7 @@
+"""
+Перевірки консольного підтвердження через справжні натискання клавіш.
+"""
+
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -37,6 +41,7 @@ async def test_keyboard_confirmation(keys, expected, tmp_path, monkeypatch):
         )
         keyboard.send_text(keys)
         result = await common.confirm_publication()
-    assert result["action"] == expected
+
+    assert result.action == expected
     if expected == "edit":
-        assert result["content"] == "# Відредаговано"
+        assert result.content == "# Відредаговано"

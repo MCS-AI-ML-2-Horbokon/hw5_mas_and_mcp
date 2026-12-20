@@ -1,21 +1,29 @@
-import json
-from typing import Literal
+"""
+Вкладений цикл планування, виконання та перепланування аналізу джерел.
+"""
 
-from langchain_core.messages import AIMessage
+import json
+from collections.abc import Sequence
+from typing import Self, cast
+
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, AnyMessage, BaseMessage
+from langchain_core.runnables import Runnable
 from langgraph.func import entrypoint, task
+from langgraph.graph import MessagesState
 from pydantic import BaseModel, Field, model_validator
 
 from config import MAX_EXECUTED_STEPS, MAX_PLAN_STEPS
+from domain import AgentRole, PlanAction
 from prompts import PLANNER_PROMPT, REPLANNER_PROMPT
 
 
-# Схеми й цикл адаптовано з hw2/schemas.py та hw3_library/planning.py.
 class Plan(BaseModel):
     steps: list[str] = Field(min_length=1, max_length=MAX_PLAN_STEPS)
 
 
 class ReplanDecision(BaseModel):
-    action: Literal["continue", "replan", "finish"]
+    action: PlanAction
     steps: list[str] | None = Field(
         default=None,
         max_length=MAX_PLAN_STEPS,
@@ -24,23 +32,39 @@ class ReplanDecision(BaseModel):
     summary: str
 
     @model_validator(mode="after")
-    def check_steps(self):
-        if self.action == "replan" and not self.steps:
+    def check_steps(self) -> Self:
+        """
+        Для перепланування потрібні кроки; зайві steps для інших дій не заважають.
+        """
+        if self.action == PlanAction.REPLAN and not self.steps:
             raise ValueError("Для replan потрібні непорожні нові кроки")
+
         return self
 
 
-def build_analysis(model, executor):
+def build_analysis(model: BaseChatModel, executor: Runnable) -> Runnable:
+    """
+    Вбудовує обмежений цикл планування та перевірки результатів у агента-аналітика.
+    """
     planner = model.with_structured_output(Plan)
     replanner = model.with_structured_output(ReplanDecision)
 
     @task
-    async def make_plan(messages):
-        return await planner.ainvoke([("system", PLANNER_PROMPT), *messages])
+    async def make_plan(messages: Sequence[BaseMessage]) -> Plan:
+        """
+        Створює початковий план на основі отриманого контексту.
+        """
+        result = await planner.ainvoke([("system", PLANNER_PROMPT), *messages])
+        return Plan.model_validate(result)
 
     @task
-    async def execute(messages, step, results):
-        return await executor.ainvoke(
+    async def execute(
+        messages: Sequence[BaseMessage], step: str, results: list[str]
+    ) -> MessagesState:
+        """
+        Передає виконавцю один крок та вже зібрані докази.
+        """
+        response = await executor.ainvoke(
             {
                 "messages": [
                     *messages,
@@ -48,10 +72,14 @@ def build_analysis(model, executor):
                 ]
             }
         )
+        return cast(MessagesState, response)
 
     @task
-    async def replan(remaining, results):
-        return await replanner.ainvoke(
+    async def replan(remaining: list[str], results: list[str]) -> ReplanDecision:
+        """
+        Вирішує, чи достатньо доказів або решту плану потрібно змінити.
+        """
+        result = await replanner.ainvoke(
             [
                 ("system", REPLANNER_PROMPT),
                 (
@@ -62,27 +90,44 @@ def build_analysis(model, executor):
                 ),
             ]
         )
+        return ReplanDecision.model_validate(result)
 
-    @entrypoint(name="analysis_agent")
-    async def analysis(state):
+    @entrypoint(name=AgentRole.ANALYST)
+    async def analysis(state: MessagesState) -> MessagesState:
+        """
+        Зберігає лише нові повідомлення виконавця та підсумок перевірки плану.
+        """
         messages = state["messages"]
         plan = await make_plan(messages)
-        remaining, results, outputs = list(plan.steps), [], []
+        remaining = list(plan.steps)
+        results: list[str] = []
+        outputs: list[AnyMessage] = []
         summary = ""
+
         while remaining and len(results) < MAX_EXECUTED_STEPS:
-            response = await execute(messages, remaining.pop(0), results)
+            step = remaining.pop(0)
+            response = await execute(messages, step, results)
             # Зберігаємо тільки нові повідомлення для історії й підрахунку токенів.
-            outputs.extend(response["messages"][len(messages) + 1 :])
-            results.append(str(response["messages"][-1].content))
+            context_size = len(messages) + 1
+            new_messages = response["messages"][context_size:]
+            outputs.extend(new_messages)
+
+            last_message = response["messages"][-1]
+            results.append(str(last_message.content))
+
             decision = await replan(remaining, results)
             summary = decision.summary
-            if decision.action == "finish":
+
+            if decision.action == PlanAction.FINISH:
                 break
-            if decision.action == "replan":
+
+            if decision.action == PlanAction.REPLAN:
+                assert decision.steps is not None
                 remaining = decision.steps
+
         return {
-            "messages": [*outputs, AIMessage(content=summary, name="analysis_agent")]
+            "messages": [*outputs, AIMessage(content=summary, name=AgentRole.ANALYST)]
         }
 
-    analysis.name = "analysis_agent"
-    return analysis.with_config(metadata={"agent_name": "analysis_agent"})
+    analysis.name = AgentRole.ANALYST
+    return analysis.with_config(metadata={"agent_name": AgentRole.ANALYST})

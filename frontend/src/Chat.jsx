@@ -1,19 +1,30 @@
 import { useEffect, useRef, useState } from 'react'
-import { Link, useNavigate, useParams } from 'react-router-dom'
+import { useNavigate, useParams } from 'react-router-dom'
 import { request, useApi } from './api.js'
+import ChatMessage from './ChatMessage.jsx'
+import ChatProgress from './ChatProgress.jsx'
+import DraftApproval from './DraftApproval.jsx'
 
 export default function Chat({ onChange }) {
   const { threadId } = useParams()
   const navigate = useNavigate()
   const [version, setVersion] = useState(0)
-  const { data, loading, error: loadError } = useApi(threadId ? `/api/chats/${threadId}` : null, version)
+  const historyPath = threadId ? `/api/chats/${threadId}` : null
+  const { data, loading, error: loadError } = useApi(historyPath, version)
   const [text, setText] = useState('')
   const [busy, setBusy] = useState(false)
+  const [deleting, setDeleting] = useState(false)
   const [error, setError] = useState('')
   const history = useRef(null)
   const messages = data?.messages || []
+  const events = data?.events || []
   const draft = data?.draft
-  const working = busy || data?.busy || (loading && !data && !!threadId)
+  const initialLoading = loading && !data && !!threadId
+  const working = busy || data?.busy || initialLoading
+  const errorMessage = error || loadError || data?.error
+  const inputDisabled = working || deleting || !!loadError
+  const sendDisabled = inputDisabled || !text.trim()
+  const messageLabel = draft ? 'Запропонуйте зміни або продовжте розмову' : 'Повідомлення'
 
   useEffect(() => {
     setText('')
@@ -22,8 +33,10 @@ export default function Chat({ onChange }) {
   }, [threadId])
 
   useEffect(() => {
-    if (history.current) history.current.scrollTop = history.current.scrollHeight
-  }, [data?.messages?.length])
+    if (history.current) {
+      history.current.scrollTop = history.current.scrollHeight
+    }
+  }, [messages.length])
 
   useEffect(() => {
     if (!threadId) return
@@ -33,24 +46,33 @@ export default function Chat({ onChange }) {
 
   async function send(approval = null) {
     const message = text.trim()
-    if (working || (!approval && !message)) return
+    if (working || deleting || (!approval && !message)) return
     setBusy(true)
     setError('')
     try {
       let targetId = threadId
       if (!targetId) {
+        const newChat = { title: message.slice(0, 100) }
         const created = await request('/api/chats', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ title: message.slice(0, 100) }),
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(newChat),
         })
         targetId = created.thread_id
         navigate(`/chats/${targetId}`)
         onChange()
       }
+
+      const payload = { thread_id: targetId }
+      if (approval) {
+        payload.approval = approval
+      } else {
+        payload.message = message
+      }
       const result = await request('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ thread_id: targetId, ...(approval ? { approval } : { message }) }),
+        body: JSON.stringify(payload),
       })
       setText('')
       setVersion((value) => value + 1)
@@ -63,38 +85,74 @@ export default function Chat({ onChange }) {
     }
   }
 
+  function handleSubmit(event) {
+    event.preventDefault()
+    send()
+  }
+
+  async function deleteChat() {
+    if (working || deleting || !threadId) return
+    if (!window.confirm('Видалити чат і його історію?')) return
+
+    setDeleting(true)
+    setError('')
+    try {
+      await request(`/api/chats/${threadId}`, { method: 'DELETE' })
+      onChange()
+      navigate('/')
+    } catch (error) {
+      setError(error.message)
+    } finally {
+      setDeleting(false)
+    }
+  }
+
   return (
     <section className="chat" aria-labelledby="chat-title">
-      <header><p className="eyebrow">ДОСЛІДНИЦЬКИЙ АГЕНТ</p><h1 id="chat-title">{data?.title || 'Нова розмова'}</h1></header>
+      <header>
+        <p className="eyebrow">ДОСЛІДНИЦЬКИЙ АГЕНТ</p>
+        <h1 id="chat-title">{data?.title || 'Нова розмова'}</h1>
+      </header>
       <div className="chat-history" role="log" aria-label="Історія чату" ref={history}>
-        {loading && !data && threadId && <p role="status">Завантажуємо розмову…</p>}
-        {!threadId && <div className="empty"><h2>Що дослідимо сьогодні?</h2><p>Поставте питання про статтю або попросіть підготувати рев’ю.</p></div>}
-        {messages.map((message, index) => <div className={`message ${message.role}`} key={index}>
-          <strong>{message.role === 'user' ? 'Ви' : 'Дослідник'}</strong>
-          {message.role === 'assistant'
-            ? <div className="markdown" dangerouslySetInnerHTML={{ __html: message.html }} />
-            : <p>{message.content}</p>}
-          {message.draft_url && <Link to={new URL(message.draft_url, window.location.origin).pathname}>Відкрити чернетку →</Link>}
-          {message.url && <Link to={new URL(message.url, window.location.origin).pathname}>Відкрити опублікований огляд →</Link>}
-        </div>)}
+        {initialLoading && <p role="status">Завантажуємо розмову…</p>}
+        {!threadId && (
+          <div className="empty">
+            <h2>Що дослідимо сьогодні?</h2>
+            <p>Поставте питання про статтю або попросіть підготувати рев’ю.</p>
+          </div>
+        )}
+        {messages.map((message, index) => (
+          <ChatMessage key={index} message={message} />
+        ))}
       </div>
-      {working && <p role="status">{data?.events?.length
-        ? `${data.events.at(-1).agent}: ${data.events.at(-1).activity}`
-        : 'Агент починає дослідження…'}</p>}
-      {data?.events?.length > 0 && <details className="progress">
-        <summary>Етапи дослідження ({data.events.length})</summary>
-        <ol>{data.events.map((event) => <li key={event.id}><strong>{event.agent}:</strong> {event.activity}</li>)}</ol>
-      </details>}
-      {(error || loadError || data?.error) && <p role="alert">{error || loadError || data.error}</p>}
-      {draft && <div className="approval">
-        <p><Link to={new URL(draft.url, window.location.origin).pathname}>Чернетка: {draft.title}</Link></p>
-        <button disabled={working} onClick={() => send({ action: 'approve' })}>Опублікувати</button>{' '}
-        <button className="secondary" disabled={working} onClick={() => send({ action: 'reject' })}>Відхилити</button>
-      </div>}
-      <form className="composer" onSubmit={(event) => { event.preventDefault(); send() }}>
-        <label htmlFor="chat-message">{draft ? 'Запропонуйте зміни або продовжте розмову' : 'Повідомлення'}</label>
-        <textarea id="chat-message" placeholder="Запитайте про дослідження…" value={text} onChange={(event) => setText(event.target.value)} rows={3} maxLength={100000} disabled={working || !!loadError} required />
-        <button disabled={working || !!loadError || !text.trim()}>Надіслати</button>
+      <ChatProgress events={events} working={working} />
+      {errorMessage && <p role="alert">{errorMessage}</p>}
+      <DraftApproval draft={draft} disabled={working || deleting} onDecision={send} />
+      <form className="composer" onSubmit={handleSubmit}>
+        <label htmlFor="chat-message">{messageLabel}</label>
+        <textarea
+          id="chat-message"
+          placeholder="Запитайте про дослідження…"
+          value={text}
+          onChange={(event) => setText(event.target.value)}
+          rows={3}
+          maxLength={100000}
+          disabled={inputDisabled}
+          required
+        />
+        <div className="composer-actions">
+          <button disabled={sendDisabled}>Надіслати</button>
+          {threadId && (
+            <button
+              type="button"
+              className="secondary"
+              disabled={working || deleting || !data}
+              onClick={deleteChat}
+            >
+              {deleting ? 'Видалення…' : 'Видалити чат'}
+            </button>
+          )}
+        </div>
       </form>
     </section>
   )

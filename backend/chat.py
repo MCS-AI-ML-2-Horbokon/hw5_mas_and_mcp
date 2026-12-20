@@ -1,43 +1,41 @@
+"""
+HTTP-адаптер чату: валідація запиту, запуск сервісу й збереження відповіді.
+"""
+
 import asyncio
-import json
 import logging
+from typing import Self
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from agents.service import TurnResult, confirm_review, delete_thread, run_turn
 from backend import chats
 from backend.progress import ProgressCallback
 from backend.web import markdown
-from config import SITE_URL
-from guardrails import Approval, sanitize_output
-from main_langchain import run_test
+from domain import (
+    Approval,
+    ApprovalAction,
+    ChatRecord,
+    ChatSummary,
+    ChatTurnResponse,
+    DraftLink,
+    MessageRole,
+    ThreadReference,
+)
+from guardrails import sanitize_output
 
 router = APIRouter()
 lock = asyncio.Lock()
 logger = logging.getLogger(__name__)
 
 
-@router.get("/api/chats")
-def list_chats():
-    return chats.list_chats()
-
-
-@router.get("/api/chats/{thread_id}")
-def get_chat(thread_id: UUID):
-    item = chats.get_chat(str(thread_id))
-    if item is None:
-        raise HTTPException(404, "Чат не знайдено")
-    if item["busy"] and not lock.locked():
-        chats.fail(str(thread_id), "Виконання перервано після зупинки сервера")
-        item = chats.get_chat(str(thread_id))
-    for message in item["messages"]:
-        if message["role"] == "assistant":
-            message["html"] = markdown.render(sanitize_output(message["content"]))
-    return item
-
-
 class ChatRequest(BaseModel):
+    """
+    Один хід містить повідомлення або рішення щодо чернетки, але не обидва.
+    """
+
     model_config = ConfigDict(extra="forbid")
 
     message: str | None = Field(default=None, min_length=1, max_length=100_000)
@@ -45,82 +43,193 @@ class ChatRequest(BaseModel):
     approval: Approval | None = None
 
     @model_validator(mode="after")
-    def validate_turn(self):
-        if (self.message is None) == (self.approval is None):
+    def validate_turn(self) -> Self:
+        """
+        Не дозволяє змішати нове повідомлення з підтвердженням публікації.
+        """
+        has_message = self.message is not None
+        has_decision = self.approval is not None
+
+        if has_message == has_decision:
             raise ValueError("Передайте повідомлення або рішення щодо публікації")
-        if self.approval is not None and self.thread_id is None:
+
+        if has_decision and self.thread_id is None:
             raise ValueError("Для підтвердження потрібен thread_id")
+
         return self
+
+    def history_text(self) -> str:
+        """
+        Повертає зрозумілий запис дії для історії без технічного JSON рішення.
+        """
+        if self.message is not None:
+            return self.message
+
+        assert self.approval is not None
+
+        if self.approval.action == ApprovalAction.REJECT:
+            return "Відхилити публікацію"
+
+        return "Підтвердити публікацію"
 
 
 class NewChat(BaseModel):
+    """
+    Назва нової розмови до запуску першого дослідження.
+    """
+
     title: str = Field(min_length=1, max_length=100)
 
 
+def _load_chat(thread_id: str) -> ChatRecord:
+    """
+    Завантажує чат і прибирає застарілу ознаку зайнятості після зупинки сервера.
+    """
+    item = chats.get_chat(thread_id)
+
+    if item is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Чат не знайдено")
+
+    interrupted = item.busy and not lock.locked()
+
+    if interrupted:
+        error = "Виконання перервано після зупинки сервера"
+        chats.fail(thread_id, error)
+        item.busy = False
+        item.error = error
+
+    return item
+
+
+def _turn_response(turn: TurnResult) -> ChatTurnResponse:
+    """
+    Відбирає поля HTTP-контракту, не передаючи клієнту внутрішній об’єкт чернетки.
+    """
+    draft: DraftLink | None = None
+
+    if turn.draft:
+        draft = DraftLink(url=turn.draft.url, title=turn.draft.title)
+
+    return ChatTurnResponse(
+        thread_id=turn.thread_id,
+        content=turn.content,
+        draft=draft,
+        publication=turn.publication,
+        publication_url=turn.publication_url,
+    )
+
+
+async def _execute_request(request: ChatRequest, thread_id: str, has_history: bool) -> TurnResult:
+    """
+    Вибирає явну операцію сервісу; рішення людини не стає повідомленням моделі.
+    """
+    progress = ProgressCallback(thread_id)
+
+    if request.approval is not None:
+        return await confirm_review(
+            request.approval,
+            thread_id=thread_id,
+            progress=progress
+        )
+
+    return await run_turn(
+        request.message,
+        thread_id=thread_id,
+        resume=has_history,
+        allow_revision=True,
+        progress=progress,
+    )
+
+
+@router.get("/api/chats")
+def list_chats() -> list[ChatSummary]:
+    """
+    Повертає назви розмов для бічної панелі.
+    """
+    return chats.list_chats()
+
+
+@router.get("/api/chats/{thread_id}", response_model_exclude_none=True)
+def get_chat(thread_id: UUID) -> ChatRecord:
+    """
+    Відновлює діалог і безпечно рендерить Markdown лише відповідей агента.
+    """
+    item = _load_chat(str(thread_id))
+
+    for message in item.messages:
+        if message.role == MessageRole.ASSISTANT:
+            safe_content = sanitize_output(message.content)
+            message.html = markdown.render(safe_content)
+
+    return item
+
+
 @router.post("/api/chats")
-def create_chat(request: NewChat):
+def create_chat(request: NewChat) -> ThreadReference:
+    """
+    Створює посилання на чат до довгого запиту, щоб клієнт міг читати прогрес.
+    """
     thread_id = str(uuid4())
     chats.create(thread_id, sanitize_output(request.title))
-    return {"thread_id": thread_id}
+
+    return ThreadReference(thread_id=thread_id)
+
+
+@router.delete("/api/chats/{thread_id}")
+async def delete_chat(thread_id: UUID) -> ThreadReference:
+    """
+    Видаляє розмову та стан агента після завершення поточного дослідження.
+    """
+    if lock.locked():
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "Агент уже працює. Дочекайтеся відповіді."
+        )
+
+    async with lock:
+        chat_id = str(thread_id)
+        _load_chat(chat_id)
+        await delete_thread(chat_id)
+        chats.remove(chat_id)
+
+    return ThreadReference(thread_id=chat_id)
 
 
 @router.post("/api/chat")
-async def chat(request: ChatRequest):
+async def chat(request: ChatRequest) -> ChatTurnResponse:
+    """
+    Послідовно виконує хід і зберігає його результат разом з історією.
+    """
     if lock.locked():
-        raise HTTPException(409, "Агент уже працює. Дочекайтеся відповіді.")
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "Агент уже працює. Дочекайтеся відповіді."
+        )
+
     thread_id = str(request.thread_id or uuid4())
+
     async with lock:
         stored = chats.get_chat(thread_id)
+
         if request.thread_id is not None and stored is None:
-            raise HTTPException(404, "Чат не знайдено")
-        message = request.message or (
-            "Відхилити публікацію"
-            if request.approval.action == "reject"
-            else "Підтвердити публікацію"
-        )
-        chats.begin(thread_id, sanitize_output(message)[:100])
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Чат не знайдено")
+
+        has_history = stored is not None and bool(stored.messages)
+        history_text = sanitize_output(request.history_text())
+        chats.begin(thread_id, history_text[:100])
+
         try:
-            response = await run_test(
-                question=request.message,
-                thread_id=thread_id,
-                resume=bool(stored and stored["messages"]),
-                pause=True,
-                approval=request.approval.model_dump() if request.approval else None,
-                progress=ProgressCallback(thread_id),
-            )
+            turn = await _execute_request(request, thread_id, has_history)
         except ValueError as error:
             chats.fail(thread_id, str(error))
-            raise HTTPException(400, str(error)) from None
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, str(error)) from None
         except Exception:
             chats.fail(thread_id, "Не вдалося отримати відповідь агента")
             logger.exception("Помилка виконання агента в чаті")
             raise HTTPException(
-                502,
+                status.HTTP_502_BAD_GATEWAY,
                 "Не вдалося отримати відповідь агента. Перевірте сервер і налаштування моделі.",
             ) from None
-    pending = response.get("__interrupt__")
-    draft = pending[0].value if pending else None
-    publication = response.get("publication", "") if not draft else ""
-    try:
-        publication = json.loads(publication)
-    except ValueError, TypeError:
-        pass
-    publication_url = (
-        publication
-        if isinstance(publication, str)
-        and publication.startswith(f"{SITE_URL}/reviews/")
-        else None
-    )
-    result = {
-        "thread_id": thread_id,
-        "content": sanitize_output(
-            draft["content"] if draft else response.get("content", "")
-        ),
-        "draft": {"url": draft["url"], "title": draft["title"]} if draft else None,
-        "publication": publication
-        if isinstance(publication, str)
-        else "Не вдалося опублікувати огляд",
-        "publication_url": publication_url,
-    }
-    chats.finish(thread_id, sanitize_output(message), result)
-    return result
+
+        result = _turn_response(turn)
+        chats.finish(thread_id, history_text, result)
+
+        return result

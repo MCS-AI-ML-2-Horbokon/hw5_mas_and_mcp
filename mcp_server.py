@@ -1,3 +1,7 @@
+"""
+Альтернативна точка запуску спільного HTTP-сервера сайту та MCP.
+"""
+
 import uvicorn
 
 from config import SERVER_HOST, SERVER_PORT
